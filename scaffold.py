@@ -4,6 +4,7 @@
 #     "requests",
 #     "beautifulsoup4",
 #     "pyyaml",
+#     "pillow",
 # ]
 # ///
 """Scaffold a monthly Bugle edition from input.yaml and TEMPLATE.md.
@@ -16,8 +17,10 @@ Each entry in input.yaml is a URL, or a mapping for when a fetch fails:
     release: Thing
     art: https://f4.bcbits.com/img/a123_10.jpg   # optional
 
-Writes src/content/posts/<date>.md and artwork to
-src/content/posts/images/<date>/{releases,singles,mixes}/.
+Writes src/content/posts/<date>.md, artwork to
+src/content/posts/images/<date>/{releases,singles,mixes}/, and the releases
+board to src/content/posts/images/<date>/board.jpg (needs an even number of
+releases, at least 6).
 """
 
 import argparse
@@ -33,6 +36,7 @@ from urllib.parse import urlparse
 import requests
 import yaml
 from bs4 import BeautifulSoup
+from PIL import Image, ImageOps
 
 ROOT = Path(__file__).resolve().parent
 # input.yaml key -> (image subfolder, template link line that ends its block)
@@ -43,6 +47,9 @@ SECTIONS = {
 }
 TEMPLATE = ROOT / "TEMPLATE.md"
 POSTS = ROOT / "src" / "content" / "posts"
+BOARD_TEMPLATE = ROOT / "image-templates" / "auto" / "breakcore-bugle-board-template.jpg"
+AMEN = ROOT / "image-templates" / "auto" / "amen.jpg"
+BOARD_BOX = (1, 483, 2904, 2430)  # white area: left, top, right, bottom (exclusive)
 # Identify honestly as a script: Bandcamp serves a bot-check page ("Client
 # Challenge") to requests that claim to be a browser but don't look like one.
 HEADERS = {"User-Agent": "breakcore-bugle-scaffold/1.0"}
@@ -218,6 +225,48 @@ def fill_block(block: str, entry: Entry) -> str:
     return block
 
 
+def check_board_count(n: int) -> None:
+    """Exit unless n releases can be laid out on the board (0 means no board)."""
+    if n == 0:
+        return
+    if n % 2:
+        sys.exit(f"error: {n} releases; the board needs an even number")
+    left, top, right, bottom = BOARD_BOX
+    if 2 * ((right - left) // (n // 2)) >= bottom - top:
+        sys.exit(f"error: {n} releases is too few for the board (need at least 6)")
+
+
+def make_board(entries: list[Entry], out_path: Path) -> None:
+    """Fill the board template: half the covers along the top of the white area,
+    half along the bottom, amen.jpg stretched into the gap between."""
+    left, top, right, bottom = BOARD_BOX
+    box_w, box_h = right - left, bottom - top
+    per_row = len(entries) // 2
+    tile = box_w // per_row
+    x0 = left + (box_w - per_row * tile) // 2  # centre the row in the leftover px
+    gap = box_h - 2 * tile
+
+    board = Image.open(BOARD_TEMPLATE).convert("RGB")
+    for i, entry in enumerate(entries):
+        art_path = POSTS / entry.image
+        if entry.image.startswith("./images/") and art_path.is_file():
+            with Image.open(art_path) as img:
+                cover = ImageOps.fit(img.convert("RGB"), (tile, tile), Image.LANCZOS)
+        else:
+            print(f"warning: no artwork for {entry.url}, using a placeholder on the board",
+                  file=sys.stderr)
+            cover = Image.new("RGB", (tile, tile), (128, 128, 128))
+        row, col = divmod(i, per_row)
+        y = top if row == 0 else bottom - tile
+        board.paste(cover, (x0 + col * tile, y))
+
+    with Image.open(AMEN) as amen:
+        board.paste(amen.convert("RGB").resize((box_w, gap), Image.LANCZOS), (left, top + tile))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    board.save(out_path, quality=92)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", type=Path, default=ROOT / "input.yaml")
@@ -233,6 +282,7 @@ def main() -> None:
     output = POSTS / f"{published.isoformat()}.md"
     if output.exists() and not args.force:
         sys.exit(f"error: {output} already exists (use --force to overwrite)")
+    check_board_count(len(data.get("releases") or []))
 
     sections = {}
     for key, (subdir, _) in SECTIONS.items():
@@ -260,12 +310,19 @@ def main() -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(text)
 
+    board = None
+    if sections["releases"]:
+        board = POSTS / "images" / published.isoformat() / "board.jpg"
+        make_board(sections["releases"], board)
+
     failed = [e.url for es in sections.values() for e in es if not e.ok]
     print(
         f"wrote {output.relative_to(ROOT)}: {len(sections['releases'])} releases, "
         f"{len(sections['singles'])} singles, {len(sections['mix'])} mix",
         file=sys.stderr,
     )
+    if board:
+        print(f"wrote {board.relative_to(ROOT)}", file=sys.stderr)
     if failed:
         print("needs fixing by hand:", *failed, sep="\n  ", file=sys.stderr)
 
