@@ -43,6 +43,20 @@ Listen on [SoundCloud](url)!
 
 
 
+## Mix Of The Month
+
+### RELEASE - ARTIST
+
+![RELEASE - ARTIST](./something.jpg)
+
+PLACEHOLDER
+
+Listen on [Mixcloud](url)!
+
+
+
+
+
 ## Thanks!
 
 PLACEHOLDER
