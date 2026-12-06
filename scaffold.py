@@ -10,6 +10,12 @@
 
 Usage: uv run scaffold.py [--input input.yaml] [--force]
 
+Each entry in input.yaml is a URL, or a mapping for when a fetch fails:
+  - url: https://someone.bandcamp.com/album/thing
+    artist: Someone
+    release: Thing
+    art: https://f4.bcbits.com/img/a123_10.jpg   # optional
+
 Writes src/content/posts/<date>.md and artwork to
 src/content/posts/images/<date>/{releases,singles,mixes}/.
 """
@@ -37,9 +43,9 @@ SECTIONS = {
 }
 TEMPLATE = ROOT / "TEMPLATE.md"
 POSTS = ROOT / "src" / "content" / "posts"
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"
-}
+# Identify honestly as a script: Bandcamp serves a bot-check page ("Client
+# Challenge") to requests that claim to be a browser but don't look like one.
+HEADERS = {"User-Agent": "breakcore-bugle-scaffold/1.0"}
 TIMEOUT = 30
 
 
@@ -81,12 +87,18 @@ def fetch_bandcamp(entry: Entry) -> None:
     soup = BeautifulSoup(resp.text, "html.parser")
 
     tralbum = soup.find("script", attrs={"data-tralbum": True})
+    og_title = soup.find("meta", property="og:title")
+    if not tralbum and not og_title:
+        title = soup.title.get_text(strip=True) if soup.title else "no title"
+        raise RuntimeError(
+            f"Bandcamp returned a page without album data ({title!r}), probably a "
+            "bot check. Retry later, or set artist/release/art for it in the input file"
+        )
     if tralbum:
         data = json.loads(tralbum["data-tralbum"])
         entry.artist = data["artist"]
         entry.release = data["current"]["title"]
     else:
-        og_title = soup.find("meta", property="og:title")
         release, _, artist = html.unescape(og_title["content"]).rpartition(", by ")
         entry.artist, entry.release = artist, release
 
@@ -124,8 +136,18 @@ def fetch_mixcloud(entry: Entry) -> None:
     entry.art_url = data.get("image") or data.get("thumbnail_url")
 
 
-def fetch(url: str) -> Entry:
+def fetch(item: str | dict) -> Entry:
+    """Fetch metadata for a URL, or for a dict with `url` and optional manual
+    `artist`, `release` and `art` (image URL) fields. If artist and release are
+    both given, nothing is fetched."""
+    manual = item if isinstance(item, dict) else {"url": item}
+    url = manual["url"]
     entry = Entry(url=url)
+    if manual.get("artist") and manual.get("release"):
+        entry.artist, entry.release = manual["artist"], manual["release"]
+        entry.art_url = manual.get("art")
+        entry.ok = True
+        return entry
     try:
         if is_soundcloud(url):
             fetch_soundcloud(entry)
@@ -138,6 +160,10 @@ def fetch(url: str) -> Entry:
         entry.ok = True
     except Exception as e:
         print(f"warning: {url}: {e}", file=sys.stderr)
+    # Manual fields override (or fill in for) whatever was fetched.
+    entry.artist = manual.get("artist", entry.artist)
+    entry.release = manual.get("release", entry.release)
+    entry.art_url = manual.get("art", entry.art_url)
     return entry
 
 
@@ -214,9 +240,9 @@ def main() -> None:
         if isinstance(urls, str):  # allow `mix: <url>`
             urls = [urls]
         entries = []
-        for url in urls:
-            print(f"{key}: {url}", file=sys.stderr)
-            entry = fetch(url)
+        for item in urls:
+            print(f"{key}: {item['url'] if isinstance(item, dict) else item}", file=sys.stderr)
+            entry = fetch(item)
             download_art(entry, f"{published.isoformat()}/{subdir}")
             entries.append(entry)
         sections[key] = entries
